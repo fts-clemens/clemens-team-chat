@@ -54,6 +54,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .msg.user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 4px; }
 .msg.assistant { align-self: flex-start; background: var(--surface2); border-bottom-left-radius: 4px; }
 .msg.assistant a { color: var(--primary); }
+/* The gap in front of a link is part of its box. The left-to-right mark behind it keeps it where it was written, whatever stands beside it */
+.msg .link { white-space: nowrap; }
+.msg .link::after { content: '\200E'; }
+.msg .link a { position: relative; display: inline-block; max-width: 100%; padding-left: .5em; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.msg.user .link a { background: var(--primary); }
+.msg.assistant .link a { background: var(--surface2); }
+.msg .link a span { display: inline-flex; max-width: 100%; justify-content: flex-end; overflow: hidden; text-decoration: inherit; }
 .msg .timestamp { font-size: 11px; color: rgba(255,255,255,0.5); margin-top: 4px; display: block; }
 .msg.assistant .timestamp { color: var(--text-dim); }
 .typing { align-self: flex-start; background: var(--surface2); padding: 12px 20px; border-radius: 16px; }
@@ -161,80 +168,109 @@ function doLogout() {
   localStorage.removeItem('tc_token'); localStorage.removeItem('tc_user'); localStorage.removeItem('tc_display');
   localStorage.removeItem('tc_conv_id'); localStorage.removeItem('tc_conv_html');
   token = null; username = null; displayName = null; conversationId = null;
-  document.getElementById('login-screen').style.display = 'flex';
   document.getElementById('chat-screen').style.display = 'none';
+  // The next person starts with an empty page. Until it is there, this one shows nothing, not even the sign-in
+  for (const id of ['login-user', 'login-pin', 'msg-input']) document.getElementById(id).value = '';
+  for (const id of ['messages', 'conv-list', 'display-name']) document.getElementById(id).textContent = '';
+  location.reload();
 }
 
 function showChat() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('chat-screen').style.display = 'flex';
   document.getElementById('display-name').textContent = displayName;
-  // Restore last conversation from localStorage
+  // Only the id of the last conversation is kept here; its messages come from the server
   const savedConvId = localStorage.getItem('tc_conv_id');
-  const savedMessages = localStorage.getItem('tc_conv_html');
-  if (savedConvId && savedMessages) {
-    conversationId = savedConvId;
-    document.getElementById('messages').innerHTML = savedMessages;
-    scrollToBottom();
-  }
+  if (savedConvId) loadConversation(savedConvId, true);
   loadConversations();
 }
 
 // ─── Persistence ───
 function saveConversationState() {
-  if (conversationId) {
+  if (conversationId && token) {  // An answer can still come in after Logout
     localStorage.setItem('tc_conv_id', conversationId);
   }
-  localStorage.setItem('tc_conv_html', document.getElementById('messages').innerHTML);
 }
 
 function clearConversationState() {
   localStorage.removeItem('tc_conv_id');
-  localStorage.removeItem('tc_conv_html');
 }
 
 // ─── Messages ───
-function rewriteStorageUrls(html) {
-  // Rewrite Supabase storage URLs → team-chat proxy (avoids 401 from missing JWT)
-  // Matches: https://<project>.supabase.co/storage/v1/object/<public|sign>/documents/<path>
-  return html.replace(
-    /https:\/\/[^"'\s]+\.supabase\.co\/storage\/v1\/object\/(?:public|sign)\/documents\/([^"'\s?]+)[^"'\s]*/g,
-    API + '/files/$1?t=' + encodeURIComponent(token)
-  );
+// Basic markdown: *italic* with or without **bold** in it, **bold**, [text](url) links, bare URLs. What closes italic
+// or bold has no single star right behind it, so the star of "* **a**" stays a star. A link's text ends after 300
+// signs, a [pair] counted as one, and holds whole pairs only, so the "[1]" in front of a link stays text. A pair with a
+// "(" behind it is a link of its own. No URL goes on over a "["
+const MARKS = /\*((?:[^*\n]|\*\*[^*\n]+\*\*)+?)\*(?!\*(?!\*))|\*\*(.+?)\*\*(?!\*(?!\*))|\[((?:[^[\]\n]|\[[^[\]\n]*\](?!\()){0,300})\]\(([^\s[\]]*?)\)|(https?:\/\/[^\s<>")[\]]+)/g;
+// Signs that turn the reading direction around
+const TURNING_SIGNS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+// The end of a text behind which a link stands apart: a blank, a new line or nothing, then only what opens a bracket or
+// a quote. A tab is none of them, for it can be thinner than a blank
+const APART = /(?:^|[ \n])[<(["'“‘]*$/;
+// The signs that close a sentence behind a link
+const CLOSING = /^[.,;:!?)\]"']*/;
+
+// The address of a web page as the browser reads it, or null
+function webAddress(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    url.username = ''; url.password = '';
+    return url.href;
+  } catch (e) { return null; }
 }
 
-function addMessage(role, text) {
+// A link on one line, with the signs behind it that close the sentence. When the line is too short, a long address
+// is cut at its end and a long host at its beginning, on the screen only (the styles of .link)
+function linkLine(address, closing) {
+  const { origin } = new URL(address);
+  const line = document.createElement('span');
+  const link = document.createElement('a');
+  const host = document.createElement('span');
+  line.className = 'link';
+  link.href = address; link.target = '_blank'; link.rel = 'noopener noreferrer';
+  host.append(origin);
+  link.append(host, address.slice(origin.length));
+  line.append(link, closing);
+  return line;
+}
+
+// Puts text into an element, as text. A link shows the address it opens, and stands apart from what is in front of
+// it, also from `front`, the message up to this text
+function putText(el, text, front = '') {
+  let done = 0;
+  for (const mark of text.matchAll(MARKS)) {
+    el.append(text.slice(done, mark.index));
+    done = mark.index + mark[0].length;
+    const [all, italic, bold, words, target, bare] = mark;
+    const before = front + text.slice(0, mark.index);
+    if (bold || italic) {
+      const part = document.createElement(bold ? 'strong' : 'em');
+      putText(part, bold || italic, before);
+      el.append(part);
+      continue;
+    }
+    const address = webAddress(target || bare);
+    if (!address) { el.append(all); continue; }
+    if (words) el.append(words + ': ');
+    else if (!APART.test(before)) el.append(' ');
+    const [closing] = text.slice(done, done + 2).match(CLOSING);
+    el.append(linkLine(address, closing));
+    done += closing.length;
+  }
+  el.append(text.slice(done));
+}
+
+function addMessage(role, text, time = new Date()) {
   const el = document.createElement('div');
   el.className = `msg ${role}`;
-  // Basic markdown: **bold**, *italic*, [text](url) links, bare URLs
-  let html = text
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/\*(.+?)\*/g, '<em>$1</em>')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, function(_, linkText, url) {
-      return '<a href="' + url + '" target="_blank">\uD83D\uDCCE ' + linkText + '</a>';
-    })
-    .replace(/(^|[^"'>])(https?:\/\/[^\s<)]+)/g, function(_, prefix, url) {
-      // Extract a clean label from the URL
-      let label = url;
-      try {
-        const pathname = new URL(url).pathname;
-        // Short download URLs: /documents/files/f/{short_id}
-        if (/\/documents\/files\/f\/[a-f0-9]{8}$/.test(pathname)) {
-          label = '\uD83D\uDCCE Download File';
-        } else {
-          const filename = pathname.split('/').pop();
-          if (filename && filename.includes('.')) {
-            label = '\uD83D\uDCCE ' + decodeURIComponent(filename);
-          }
-        }
-      } catch(e) {}
-      return prefix + '<a href="' + url + '" target="_blank">' + label + '</a>';
-    });
-  // Rewrite Supabase storage URLs to go through our authenticated proxy
-  html = rewriteStorageUrls(html);
-  const time = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-  el.innerHTML = html + `<span class="timestamp">${time}</span>`;
+  putText(el, text.replace(TURNING_SIGNS, ''));
+  if (time) {
+    const stamp = document.createElement('span');
+    stamp.className = 'timestamp';
+    stamp.textContent = time.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+    el.append(stamp);
+  }
   document.getElementById('messages').appendChild(el);
   scrollToBottom();
   return el;
@@ -243,7 +279,7 @@ function addMessage(role, text) {
 function showTyping() {
   const el = document.createElement('div');
   el.className = 'typing'; el.id = 'typing-indicator';
-  el.innerHTML = '<span></span><span></span><span></span>';
+  for (let i = 0; i < 3; i++) el.append(document.createElement('span'));
   document.getElementById('messages').appendChild(el);
   scrollToBottom();
 }
@@ -306,7 +342,7 @@ async function loadConversations() {
     if (res.status === 401) { doLogout(); return; }
     const data = await res.json();
     const list = document.getElementById('conv-list');
-    list.innerHTML = '';
+    list.textContent = '';
     for (const c of data.conversations || []) {
       const div = document.createElement('div');
       div.className = 'conv-item' + (c.id === conversationId ? ' active' : '');
@@ -317,19 +353,21 @@ async function loadConversations() {
   } catch (e) {}
 }
 
-async function loadConversation(id) {
+async function loadConversation(id, opening = false) {
   try {
     const res = await fetch(`${API}/conversations/${id}`, {headers: {'Authorization': `Bearer ${token}`}});
     if (!res.ok) return;
     const conv = await res.json();
-    conversationId = id;
     const msgs = document.getElementById('messages');
-    msgs.innerHTML = '';
+    // What somebody did meanwhile goes first: more than the greeting is there, or another chat
+    if (opening && (msgs.children.length > 1 || localStorage.getItem('tc_conv_id') !== id)) return;
+    conversationId = id;
+    msgs.textContent = '';
     for (const m of conv.messages || []) {
-      addMessage(m.role, m.content);
+      addMessage(m.role, m.content, null);  // The server keeps no time with a message
     }
     saveConversationState();
-    toggleSidebar();
+    if (!opening) toggleSidebar();
     loadConversations();
   } catch (e) {}
 }
@@ -337,7 +375,7 @@ async function loadConversation(id) {
 function newChat() {
   conversationId = null;
   clearConversationState();
-  document.getElementById('messages').innerHTML = '';
+  document.getElementById('messages').textContent = '';
   addMessage('assistant', 'New conversation started. How can I help you?');
   toggleSidebar();
   loadConversations();
@@ -399,7 +437,8 @@ function autoGrow(el) {
 }
 
 // ─── Init ───
-if (token && username) { showChat(); }
+localStorage.removeItem('tc_conv_html');  // The older page kept a copy of its window there
+if (token && username) { showChat(); } else { clearConversationState(); }
 
 // Register service worker for PWA
 if ('serviceWorker' in navigator) {

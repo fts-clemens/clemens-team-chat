@@ -1,18 +1,30 @@
 // Service worker for PWA — enables "Add to Home Screen" on mobile
-const CACHE = 'clemens-chat-v1';
+const CACHE = 'clemens-chat-v2';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/'])));
   self.skipWaiting();
 });
 
+self.addEventListener('activate', (e) => {
+  e.waitUntil(replaceOlderPages());
+});
+
+// A page that an older version of this file had stored goes, and open windows load the new one
+async function replaceOlderPages() {
+  const older = (await caches.keys()).filter(name => name !== CACHE);
+  await Promise.all(older.map(name => caches.delete(name)));
+  await self.clients.claim();
+  if (!older.length) return;
+  for (const w of await self.clients.matchAll({type: 'window'})) {
+    // Not waited for: the new page can only come once this worker is through here
+    if (w.navigate) w.navigate(w.url).catch(() => {});
+  }
+}
+
 self.addEventListener('fetch', (e) => {
-  // Network-first for API calls, cache-first for static assets
-  if (e.request.url.includes('/team-chat/')) {
-    e.respondWith(fetch(e.request));
-  } else {
-    e.respondWith(
-      caches.match(e.request).then(r => r || fetch(e.request))
-    );
+  // The page comes from the network; the stored one only stands in without a connection
+  if (e.request.mode === 'navigate') {
+    e.respondWith(fetch(e.request).catch(() => caches.match('/')));
   }
 });
