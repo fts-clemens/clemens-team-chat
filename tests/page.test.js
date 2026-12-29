@@ -193,7 +193,7 @@ test('two signs that close the sentence stay on the line of the link', () => {
   for (const sign of '.,;:!?)]"\'') assert.equal(lineOf(`[x](https://there.example/)${sign}`)[1], sign);
   assert.equal(lineOf('("[x](https://there.example/).")')[1], '."');
   assert.equal(lineOf('[x](https://there.example/) (more)')[1], '');
-  for (const [open, close] of ['()', '[]', '<>', '""']) {
+  for (const [open, close] of ['()', '[]', '<>', '><', '""']) {
     assert.equal(lineOf(`${open}https://there.example/x${close}`)[0].href, 'https://there.example/x');
   }
 });
@@ -202,9 +202,11 @@ test('two signs that close the sentence stay on the line of the link', () => {
 test('the styles that keep a link on one line and in its place', () => {
   const lines = PAGE.split(/\r?\n/);
   for (const rule of [
-    '.msg .link { margin-left: .5em; white-space: nowrap; }',
-    ".msg .link::before, .msg .link::after { content: '\\200E'; }",
-    '.msg .link a { display: inline-block; max-width: calc(100% - .5em); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }',
+    '.msg .link { white-space: nowrap; }',
+    ".msg .link::after { content: '\\200E'; }",
+    '.msg .link a { position: relative; display: inline-block; max-width: 100%; padding-left: .5em; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }',
+    '.msg.user .link a { background: var(--primary); }',
+    '.msg.assistant .link a { background: var(--surface2); }',
     '.msg .link a span { display: inline-flex; max-width: 100%; justify-content: flex-end; overflow: hidden; text-decoration: inherit; }',
   ]) assert.ok(lines.includes(rule), rule);
 });
@@ -327,6 +329,7 @@ test('Logout empties the store and loads the page anew', async () => {
   boxes[2].value = 'made up';
   page.run.doLogout();
   assert.deepEqual([page.store.size, page.loads], [0, 1]);
+  assert.deepEqual(['login-screen', 'chat-screen'].map((id) => page.get(id).style.display), ['none', 'none']);
   assert.deepEqual(boxes.map((box) => box.value), ['', '', '']);
   assert.deepEqual(['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent), ['', '', '']);
   await asking;
@@ -378,8 +381,7 @@ async function startWorker(stored) {
     return answer;
   };
   worker.get = (mode) => worker.fire('fetch', { request: { mode, url } });
-  await worker.fire('install');
-  assert.equal(await worker.fire('activate'), undefined);  // The browser waits for it
+  for (const event of ['install', 'activate']) assert.equal(await worker.fire(event), undefined);  // The browser waits for it
   await settled();
   return worker;
 }

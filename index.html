@@ -54,10 +54,12 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .msg.user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 4px; }
 .msg.assistant { align-self: flex-start; background: var(--surface2); border-bottom-left-radius: 4px; }
 .msg.assistant a { color: var(--primary); }
-/* The left-to-right mark on each side of a link keeps it where it was written, whatever stands beside it */
-.msg .link { margin-left: .5em; white-space: nowrap; }
-.msg .link::before, .msg .link::after { content: '\200E'; }
-.msg .link a { display: inline-block; max-width: calc(100% - .5em); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+/* The gap in front of a link is part of its box. The left-to-right mark behind it keeps it where it was written, whatever stands beside it */
+.msg .link { white-space: nowrap; }
+.msg .link::after { content: '\200E'; }
+.msg .link a { position: relative; display: inline-block; max-width: 100%; padding-left: .5em; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+.msg.user .link a { background: var(--primary); }
+.msg.assistant .link a { background: var(--surface2); }
 .msg .link a span { display: inline-flex; max-width: 100%; justify-content: flex-end; overflow: hidden; text-decoration: inherit; }
 .msg .timestamp { font-size: 11px; color: rgba(255,255,255,0.5); margin-top: 4px; display: block; }
 .msg.assistant .timestamp { color: var(--text-dim); }
@@ -166,9 +168,8 @@ function doLogout() {
   localStorage.removeItem('tc_token'); localStorage.removeItem('tc_user'); localStorage.removeItem('tc_display');
   localStorage.removeItem('tc_conv_id'); localStorage.removeItem('tc_conv_html');
   token = null; username = null; displayName = null; conversationId = null;
-  document.getElementById('login-screen').style.display = 'flex';
   document.getElementById('chat-screen').style.display = 'none';
-  // The next person starts with an empty page, also while it loads anew
+  // The next person starts with an empty page. Until it is there, this one shows nothing, not even the sign-in
   for (const id of ['login-user', 'login-pin', 'msg-input']) document.getElementById(id).value = '';
   for (const id of ['messages', 'conv-list', 'display-name']) document.getElementById(id).textContent = '';
   location.reload();
@@ -198,7 +199,8 @@ function clearConversationState() {
 // ─── Messages ───
 // Basic markdown: *italic* with or without **bold** in it, **bold**, [text](url) links, bare URLs. What closes italic
 // or bold has no single star right behind it, so the star of "* **a**" stays a star. A link's text ends after 300
-// signs and holds whole [pairs] only, so the "[1]" in front of a link stays text. No URL goes on over a "["
+// signs, a [pair] counted as one, and holds whole pairs only, so the "[1]" in front of a link stays text. A pair with a
+// "(" behind it is a link of its own. No URL goes on over a "["
 const MARKS = /\*((?:[^*\n]|\*\*[^*\n]+\*\*)+?)\*(?!\*(?!\*))|\*\*(.+?)\*\*(?!\*(?!\*))|\[((?:[^[\]\n]|\[[^[\]\n]*\](?!\()){0,300})\]\(([^\s[\]]*?)\)|(https?:\/\/[^\s<>")[\]]+)/g;
 // Signs that turn the reading direction around
 const TURNING_SIGNS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
