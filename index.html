@@ -54,8 +54,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
 .msg.user { align-self: flex-end; background: var(--primary); color: white; border-bottom-right-radius: 4px; }
 .msg.assistant { align-self: flex-start; background: var(--surface2); border-bottom-left-radius: 4px; }
 .msg.assistant a { color: var(--primary); }
-.msg .link { white-space: nowrap; }
-.msg .link a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
+/* The left-to-right mark on each side of a link keeps it where it was written, whatever stands beside it */
+.msg .link { margin-left: .5em; white-space: nowrap; }
+.msg .link::before, .msg .link::after { content: '\200E'; }
+.msg .link a { display: inline-block; max-width: calc(100% - .5em); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 .msg .link a span { display: inline-flex; max-width: 100%; justify-content: flex-end; overflow: hidden; text-decoration: inherit; }
 .msg .timestamp { font-size: 11px; color: rgba(255,255,255,0.5); margin-top: 4px; display: block; }
 .msg.assistant .timestamp { color: var(--text-dim); }
@@ -166,7 +168,10 @@ function doLogout() {
   token = null; username = null; displayName = null; conversationId = null;
   document.getElementById('login-screen').style.display = 'flex';
   document.getElementById('chat-screen').style.display = 'none';
-  location.reload();  // The next person starts with an empty page
+  // The next person starts with an empty page, also while it loads anew
+  for (const id of ['login-user', 'login-pin', 'msg-input']) document.getElementById(id).value = '';
+  for (const id of ['messages', 'conv-list', 'display-name']) document.getElementById(id).textContent = '';
+  location.reload();
 }
 
 function showChat() {
@@ -174,7 +179,6 @@ function showChat() {
   document.getElementById('chat-screen').style.display = 'flex';
   document.getElementById('display-name').textContent = displayName;
   // Only the id of the last conversation is kept here; its messages come from the server
-  localStorage.removeItem('tc_conv_html');
   const savedConvId = localStorage.getItem('tc_conv_id');
   if (savedConvId) loadConversation(savedConvId, true);
   loadConversations();
@@ -182,7 +186,7 @@ function showChat() {
 
 // ─── Persistence ───
 function saveConversationState() {
-  if (conversationId) {
+  if (conversationId && token) {  // An answer can still come in after Logout
     localStorage.setItem('tc_conv_id', conversationId);
   }
 }
@@ -193,9 +197,9 @@ function clearConversationState() {
 
 // ─── Messages ───
 // Basic markdown: *italic* with or without **bold** in it, **bold**, [text](url) links, bare URLs. What closes italic
-// or bold has no single star right behind it, so the star of "* **a**" stays a star. No URL goes on over a "[". A
-// link's text has a limit, so that a long odd message takes no time
-const MARKS = /\*((?:[^*\n]|\*\*[^*\n]+\*\*)+?)\*(?!\*(?!\*))|\*\*(.+?)\*\*(?!\*(?!\*))|\[((?:(?!\]\().){0,300})\]\(([^\s[\]]*?)\)|(https?:\/\/[^\s<>")[\]]+)/g;
+// or bold has no single star right behind it, so the star of "* **a**" stays a star. A link's text ends after 300
+// signs and holds whole [pairs] only, so the "[1]" in front of a link stays text. No URL goes on over a "["
+const MARKS = /\*((?:[^*\n]|\*\*[^*\n]+\*\*)+?)\*(?!\*(?!\*))|\*\*(.+?)\*\*(?!\*(?!\*))|\[((?:[^[\]\n]|\[[^[\]\n]*\](?!\()){0,300})\]\(([^\s[\]]*?)\)|(https?:\/\/[^\s<>")[\]]+)/g;
 // Signs that turn the reading direction around
 const TURNING_SIGNS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 // The end of a text behind which a link stands apart: a blank, a new line or nothing, then only what opens a bracket or
@@ -431,7 +435,8 @@ function autoGrow(el) {
 }
 
 // ─── Init ───
-if (token && username) { showChat(); }
+localStorage.removeItem('tc_conv_html');  // The older page kept a copy of its window there
+if (token && username) { showChat(); } else { clearConversationState(); }
 
 // Register service worker for PWA
 if ('serviceWorker' in navigator) {

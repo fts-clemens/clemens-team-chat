@@ -54,7 +54,8 @@ function openPage(kept = {}, answers = {}) {
   messages.children[0].append(GREETING);
   const page = { store, messages, asked: [], loads: 0, get: (id) => elements.get(id) };
   page.run = vm.createContext({
-    URL, navigator: {}, window: {}, setTimeout: (f) => f(),
+    URL, window: {}, setTimeout: (f) => f(),
+    navigator: { serviceWorker: { register: async (file) => { page.worker = file; } } },
     document: {
       createElement: (tag) => new Element(tag),
       getElementById: (id) => elements.get(id) ?? messages.children.find((el) => el.id === id) ?? null,
@@ -120,6 +121,10 @@ const MESSAGES = [
   ['words with an address, in bold', '**[Statement](https://there.example/s.pdf)**',
     '(bold Statement: (link https://there.example/s.pdf))'],
   ['words that hold brackets', '[Rent [2026]](https://there.example/r)', 'Rent [2026]: (link https://there.example/r)'],
+  ['brackets in front of a link stay text', '[1] [One](https://one.example/1) [2B] **due** https://two.example/2 [Three](https://one.example/3)',
+    '[1] One: (link https://one.example/1) [2B] (bold due) (link https://two.example/2) Three: (link https://one.example/3)'],
+  ['a link in the words of another one', '[a [One](https://one.example/1) b](https://two.example/2)',
+    '[a One: (link https://one.example/1) b]( (link https://two.example/2))'],
   ['words that are an address', '[https://one.example](https://two.example/x)',
     'https://one.example: (link https://two.example/x)'],
   ['words of 300 signs, and of one more', `[${LONG}](https://there.example/x) [${LONG}g](https://there.example/x)`,
@@ -188,14 +193,18 @@ test('two signs that close the sentence stay on the line of the link', () => {
   for (const sign of '.,;:!?)]"\'') assert.equal(lineOf(`[x](https://there.example/)${sign}`)[1], sign);
   assert.equal(lineOf('("[x](https://there.example/).")')[1], '."');
   assert.equal(lineOf('[x](https://there.example/) (more)')[1], '');
+  for (const [open, close] of ['()', '[]', '<>', '""']) {
+    assert.equal(lineOf(`${open}https://there.example/x${close}`)[0].href, 'https://there.example/x');
+  }
 });
 
 // No test here can see a line. What these styles do was measured on a screen of 375 pixels
-test('the styles that keep a link on one line', () => {
+test('the styles that keep a link on one line and in its place', () => {
   const lines = PAGE.split(/\r?\n/);
   for (const rule of [
-    '.msg .link { white-space: nowrap; }',
-    '.msg .link a { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }',
+    '.msg .link { margin-left: .5em; white-space: nowrap; }',
+    ".msg .link::before, .msg .link::after { content: '\\200E'; }",
+    '.msg .link a { display: inline-block; max-width: calc(100% - .5em); overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }',
     '.msg .link a span { display: inline-flex; max-width: 100%; justify-content: flex-end; overflow: hidden; text-decoration: inherit; }',
   ]) assert.ok(lines.includes(rule), rule);
 });
@@ -217,6 +226,10 @@ test('the page puts in text only', () => {
 // ─── Opening ───
 test('the page starts with one message, the greeting', () => {
   assert.equal(PAGE.match(/class="msg /g).length, 1);
+});
+
+test('the page starts its worker', () => {
+  assert.equal(openPage().worker, 'sw.js');
 });
 
 const CONVERSATION = {
@@ -304,10 +317,20 @@ test('an answer: its file gets a line, and the device keeps the id alone', async
 });
 
 test('Logout empties the store and loads the page anew', async () => {
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1', tc_conv_html: 'x' }, { 'GET /conversations': [200, LIST] });
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1', tc_conv_html: 'x' }, {
+    'GET /conversations': [200, LIST], 'POST /query': [200, { response: 'Yes.', conversation_id: 'c1' }],
+  });
   await settled();
+  const boxes = ['login-user', 'login-pin', 'msg-input'].map(page.get);
+  for (const box of boxes) box.value = 'made up';
+  const asking = page.run.sendMessage();
+  boxes[2].value = 'made up';
   page.run.doLogout();
   assert.deepEqual([page.store.size, page.loads], [0, 1]);
+  assert.deepEqual(boxes.map((box) => box.value), ['', '', '']);
+  assert.deepEqual(['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent), ['', '', '']);
+  await asking;
+  assert.equal(page.store.size, 0);
 });
 
 test('an ended sign-in does the same once', async () => {
@@ -316,9 +339,9 @@ test('an ended sign-in does the same once', async () => {
   });
   await settled();
   assert.deepEqual([page.store.size, page.loads], [0, 1]);
-  const anew = openPage();
+  const anew = openPage({ tc_conv_id: 'c1', tc_conv_html: 'x' });
   await settled();
-  assert.deepEqual([anew.asked, anew.loads], [[], 0]);
+  assert.deepEqual([anew.asked, anew.loads, anew.store.size], [[], 0, 0]);
 });
 
 // ─── sw.js ───
@@ -330,7 +353,7 @@ async function startWorker(stored) {
   vm.runInNewContext(read('sw.js'), {
     self: {
       addEventListener: (name, f) => { heard[name] = f; },
-      skipWaiting: () => {},
+      skipWaiting: () => { worker.skipped = true; },
       clients: {
         claim: async () => { worker.claimed = true; },
         matchAll: async (which) => (worker.claimed && which.type === 'window' ? [
@@ -351,12 +374,12 @@ async function startWorker(stored) {
   worker.fire = async (name, event) => {
     let answer = 'left to the browser';
     const take = (promise) => { answer = promise; };
-    heard[name]?.({ ...event, waitUntil: take, respondWith: take });
+    heard[name]?.({ ...event, [name === 'fetch' ? 'respondWith' : 'waitUntil']: take });
     return answer;
   };
   worker.get = (mode) => worker.fire('fetch', { request: { mode, url } });
   await worker.fire('install');
-  await worker.fire('activate');
+  assert.equal(await worker.fire('activate'), undefined);  // The browser waits for it
   await settled();
   return worker;
 }
@@ -365,6 +388,7 @@ test('sw.js: an older store goes, and the open window loads once', { timeout: 50
   const worker = await startWorker(['clemens-chat-v1']);
   assert.deepEqual([...worker.stores], [['clemens-chat-v2', 'stored: /']]);
   assert.deepEqual(worker.loaded, ['https://chat.example/']);
+  assert.equal(worker.skipped, true);
 });
 
 test('sw.js: a first visit loads nothing again', async () => {
