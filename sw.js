@@ -1,5 +1,6 @@
 // Service worker for PWA — enables "Add to Home Screen" on mobile
-const CACHE = 'clemens-chat-v2';
+// Goes up by one with every change of index.html: only then does a device renew the page it has stored
+const CACHE = 'clemens-chat-v3';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/'])));

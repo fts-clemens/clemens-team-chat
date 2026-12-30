@@ -167,12 +167,24 @@ async function doLogin() {
 function doLogout() {
   localStorage.removeItem('tc_token'); localStorage.removeItem('tc_user'); localStorage.removeItem('tc_display');
   localStorage.removeItem('tc_conv_id'); localStorage.removeItem('tc_conv_html');
+  startAnew();
+}
+
+function startAnew() {
   token = null; username = null; displayName = null; conversationId = null;
   document.getElementById('chat-screen').style.display = 'none';
   // The next person starts with an empty page. Until it is there, this one shows nothing, not even the sign-in
   for (const id of ['login-user', 'login-pin', 'msg-input']) document.getElementById(id).value = '';
   for (const id of ['messages', 'conv-list', 'display-name']) document.getElementById(id).textContent = '';
   location.reload();
+}
+
+// Logout in one window ends the chat in the others too, also in one that hears of it only after the next sign-in, and
+// in a page that the browser had kept and shows again at a click on Back
+for (const event of ['storage', 'pageshow']) {
+  window.addEventListener(event, () => {
+    if (token && localStorage.getItem('tc_token') !== token) startAnew();
+  });
 }
 
 function showChat() {
@@ -221,7 +233,8 @@ function webAddress(raw) {
 }
 
 // A link on one line, with the signs behind it that close the sentence. When the line is too short, a long address
-// is cut at its end and a long host at its beginning, on the screen only (the styles of .link)
+// is cut at its end and a long host at its beginning, on the screen only (the styles of .link). The "/" behind the
+// host is in the host's box, so it is always seen: it says where the host ends. new URL writes one behind every host
 function linkLine(address, closing) {
   const { origin } = new URL(address);
   const line = document.createElement('span');
@@ -229,8 +242,8 @@ function linkLine(address, closing) {
   const host = document.createElement('span');
   line.className = 'link';
   link.href = address; link.target = '_blank'; link.rel = 'noopener noreferrer';
-  host.append(origin);
-  link.append(host, address.slice(origin.length));
+  host.append(origin + '/');
+  link.append(host, address.slice(origin.length + 1));
   line.append(link, closing);
   return line;
 }
