@@ -52,9 +52,9 @@ function openPage(kept = {}, answers = {}) {
   const messages = elements.get('messages');
   messages.append(new Element('div'));
   messages.children[0].append(GREETING);
-  const page = { store, messages, asked: [], loads: 0, get: (id) => elements.get(id) };
+  const page = { store, messages, heard: {}, asked: [], loads: 0, get: (id) => elements.get(id) };
   page.run = vm.createContext({
-    URL, window: {}, setTimeout: (f) => f(),
+    URL, window: { addEventListener: (name, f) => { page.heard[name] = f; } }, setTimeout: (f) => f(),
     navigator: { serviceWorker: { register: async (file) => { page.worker = file; } } },
     document: {
       createElement: (tag) => new Element(tag),
@@ -183,11 +183,19 @@ for (const [name, written, expected] of MESSAGES) {
 const lineOf = (message) => openPage().run.addMessage('assistant', message)
   .children.find((el) => el.className === 'link').inside;
 
-test('a link has its host in a box of its own', () => {
-  const [link] = lineOf('[Statement](https://there.example:8080/x?y=1)');
-  assert.equal(link.children[0].tag, 'span');
-  assert.deepEqual(link.inside.map((part) => part.textContent ?? part), ['https://there.example:8080', '/x?y=1']);
-});
+// That box is cut at its beginning, so its last sign, the "/", is always seen
+for (const [name, written, host, rest] of [
+  ['with a port', 'https://there.example:8080/x?y=1', 'https://there.example:8080/', 'x?y=1'],
+  ['of one word', 'http://intranet/x', 'http://intranet/', 'x'],
+  ['with nothing behind it', 'https://there.example', 'https://there.example/', ''],
+  ['with a question behind it', 'https://there.example?y=1', 'https://there.example/', '?y=1'],
+]) {
+  test(`a link has its host and the "/" behind it in a box of their own: a host ${name}`, () => {
+    const [link] = lineOf(`[Statement](${written})`);
+    assert.equal(link.children[0].tag, 'span');
+    assert.deepEqual(link.inside.map((part) => part.textContent ?? part), [host, rest]);
+  });
+}
 
 test('two signs that close the sentence stay on the line of the link', () => {
   for (const sign of '.,;:!?)]"\'') assert.equal(lineOf(`[x](https://there.example/)${sign}`)[1], sign);
@@ -336,6 +344,40 @@ test('Logout empties the store and loads the page anew', async () => {
   assert.equal(page.store.size, 0);
 });
 
+// `there`: what the other window does to the store that both share. This one hears of it at once (storage), or when the
+// browser, which had kept it, shows it again (pageshow)
+for (const [name, kept, there, empty] of [
+  ['Logout', SIGNED_IN, (store) => store.clear(), true],
+  ['Logout, heard of after the next sign-in', SIGNED_IN, (store) => store.set('tc_token', 'the next one'), true],
+  ['another conversation', SIGNED_IN, (store) => store.set('tc_conv_id', 'c2'), false],
+  ['a sign-in, with nobody signed in here', {}, (store) => store.set('tc_token', 'the next one'), false],
+]) {
+  test(`in another window: ${name}`, async () => {
+    for (const event of ['storage', 'pageshow']) {
+      const answers = { 'GET /conversations': [200, LIST] };
+      const page = openPage(kept, answers);
+      await settled();
+      page.get('msg-input').value = 'made up';
+      there(page.store);
+      const stored = [...page.store];
+      for (const kind of [event, 'storage']) {  // One Logout is heard of more than once
+        page.heard[kind]();
+        assert.equal(page.loads, empty ? 1 : 0, event);
+      }
+      if (empty) {  // An answer that comes in late lets the window ask once more. Without a key it is refused
+        answers['GET /conversations'] = [401, {}];
+        await page.run.loadConversations();
+      }
+      assert.deepEqual([page.loads, page.get('chat-screen').style.display === 'none'], empty ? [1, true] : [0, false], event);
+      const left = ['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent);
+      assert.equal(left.join('') + page.get('msg-input').value === '', empty, event);
+      assert.deepEqual([...page.store], stored, event);
+      page.heard.pageshow();  // Somebody left the page before it had loaded anew, and comes back to it
+      assert.equal(page.loads, empty ? 2 : 0, event);
+    }
+  });
+}
+
 test('an ended sign-in does the same once', async () => {
   const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1' }, {
     'GET /conversations': [401, {}], 'GET /conversations/c1': [401, {}],
@@ -387,8 +429,8 @@ async function startWorker(stored) {
 }
 
 test('sw.js: an older store goes, and the open window loads once', { timeout: 5000 }, async () => {
-  const worker = await startWorker(['clemens-chat-v1']);
-  assert.deepEqual([...worker.stores], [['clemens-chat-v2', 'stored: /']]);
+  const worker = await startWorker(['clemens-chat-v2']);
+  assert.deepEqual([...worker.stores], [['clemens-chat-v3', 'stored: /']]);
   assert.deepEqual(worker.loaded, ['https://chat.example/']);
   assert.equal(worker.skipped, true);
 });
