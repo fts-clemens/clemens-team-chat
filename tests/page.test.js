@@ -360,7 +360,7 @@ for (const [name, kept, there, empty] of [
       page.get('msg-input').value = 'made up';
       there(page.store);
       const stored = [...page.store];
-      for (let i = 0; i < 2; i++) page.heard[event]();
+      for (const kind of [event, 'storage']) page.heard[kind]();  // One Logout is heard of more than once
       if (empty) {  // An answer that comes in late lets the window ask once more. Without a key it is refused
         answers['GET /conversations'] = [401, {}];
         await page.run.loadConversations();
@@ -369,6 +369,8 @@ for (const [name, kept, there, empty] of [
       const left = ['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent);
       assert.equal(left.join('') + page.get('msg-input').value === '', empty, event);
       assert.deepEqual([...page.store], stored, event);
+      page.heard.pageshow();  // Somebody left the page before it had loaded anew, and comes back to it
+      assert.equal(page.loads, empty ? 2 : 0, event);
     }
   });
 }
