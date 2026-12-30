@@ -360,7 +360,10 @@ for (const [name, kept, there, empty] of [
       page.get('msg-input').value = 'made up';
       there(page.store);
       const stored = [...page.store];
-      for (const kind of [event, 'storage']) page.heard[kind]();  // One Logout is heard of more than once
+      for (const kind of [event, 'storage']) {  // One Logout is heard of more than once
+        page.heard[kind]();
+        assert.equal(page.loads, empty ? 1 : 0, event);
+      }
       if (empty) {  // An answer that comes in late lets the window ask once more. Without a key it is refused
         answers['GET /conversations'] = [401, {}];
         await page.run.loadConversations();
