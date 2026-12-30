@@ -165,6 +165,7 @@ async function doLogin() {
 }
 
 function doLogout() {
+  if (!token) return;  // An answer can still come in after Logout, and by then the next one may have signed in
   localStorage.removeItem('tc_token'); localStorage.removeItem('tc_user'); localStorage.removeItem('tc_display');
   localStorage.removeItem('tc_conv_id'); localStorage.removeItem('tc_conv_html');
   startAnew();

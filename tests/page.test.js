@@ -354,12 +354,17 @@ for (const [name, kept, there, empty] of [
 ]) {
   test(`in another window: ${name}`, async () => {
     for (const event of ['storage', 'pageshow']) {
-      const page = openPage(kept, { 'GET /conversations': [200, LIST] });
+      const answers = { 'GET /conversations': [200, LIST] };
+      const page = openPage(kept, answers);
       await settled();
       page.get('msg-input').value = 'made up';
       there(page.store);
       const stored = [...page.store];
       for (let i = 0; i < 2; i++) page.heard[event]();
+      if (empty) {  // An answer that comes in late lets the window ask once more. Without a key it is refused
+        answers['GET /conversations'] = [401, {}];
+        await page.run.loadConversations();
+      }
       assert.deepEqual([page.loads, page.get('chat-screen').style.display === 'none'], empty ? [1, true] : [0, false], event);
       const left = ['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent);
       assert.equal(left.join('') + page.get('msg-input').value === '', empty, event);
