@@ -152,8 +152,10 @@ async function doLogin() {
   const errEl = document.getElementById('login-error');
   if (!user || !pin) { errEl.textContent = 'Enter username and PIN'; return; }
   const [pressed, heard] = [Date.now(), logouts];
-  // No answer counts any more once somebody is in, after a Logout, or when another name stands in the form
-  const late = () => token || logouts !== heard || document.getElementById('login-user').value.trim() !== user;
+  // No answer counts any more once somebody is in, after a Logout, or when another name stands in the form. Capitals, and
+  // blanks around it, make no other name
+  const late = () => token || logouts !== heard
+    || document.getElementById('login-user').value.trim().toLowerCase() !== user.toLowerCase();
   try {
     const res = await fetch(`${API}/auth/login`, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -162,12 +164,14 @@ async function doLogin() {
     const data = await res.json();
     if (late()) return;
     if (!res.ok) { errEl.textContent = data.detail || 'Login failed'; return; }
+    // The browser can refuse to keep one of these. Nobody is in then, also at the next opening: an older key goes, and
+    // the new one comes last
+    localStorage.removeItem('tc_token');
+    localStorage.setItem('tc_user', data.username);
+    localStorage.setItem('tc_display', data.display_name);
+    localStorage.setItem('tc_token', data.token);
     token = data.token; username = data.username; displayName = data.display_name;
     signedIn = { pressed, answered: Date.now() };
-    localStorage.setItem('tc_token', token);
-    localStorage.setItem('tc_user', username);
-    localStorage.setItem('tc_display', displayName);
-    document.getElementById('msg-input').value = '';  // Whoever comes in at the form has no words of their own there
     showChat();
   } catch (e) { if (!late()) errEl.textContent = 'Connection error. Try again.'; }
 }
@@ -217,8 +221,13 @@ function showChat() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('chat-screen').style.display = 'flex';
   document.getElementById('display-name').textContent = displayName;
-  // On the way back to a page the browser puts half-written words only into a box with the same name
+  // The box for a question begins empty. On the way back to a page a browser puts half-written words into it before this
+  // line, or only into a box with the same name
+  document.getElementById('msg-input').value = '';
   document.getElementById('msg-input').name = username;
+  // Firefox, the only one with this style, keeps them for a closed tab too, but none of a box with "off". In the others
+  // "off" would cost the word suggestions of a phone's keyboard, and one's own words on the way back
+  if (CSS.supports('-moz-appearance', 'none')) document.getElementById('msg-input').autocomplete = 'off';
   // Only the id of the last conversation is kept here; its messages come from the server
   const savedConvId = savedConversation();
   if (savedConvId) loadConversation(savedConvId, true);
@@ -486,7 +495,9 @@ function autoGrow(el) {
 
 // ─── Init ───
 localStorage.removeItem('tc_conv_html');  // The older page kept a copy of its window there
-if (token && username) { showChat(); } else { clearConversationState(); }
+// A key that was kept without a name lets nobody in, so it doesn't count. The box for a question begins empty here too
+if (token && username) { showChat(); }
+else { token = null; document.getElementById('msg-input').value = ''; clearConversationState(); }
 
 // Register service worker for PWA
 if ('serviceWorker' in navigator) {
