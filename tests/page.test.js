@@ -1,6 +1,7 @@
 'use strict';
 // The page's own script and sw.js, run by Node alone: node tests/page.test.js
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { test } = require('node:test');
@@ -45,16 +46,24 @@ for (const way of ['innerHTML', 'outerHTML', 'insertAdjacentHTML']) {
 }
 
 // Opens the page. `kept`: what the device has stored. `answers`: what the server says to a request,
-// as [status, body] or a promise of it
-function openPage(kept = {}, answers = {}) {
+// as [status, body] or a promise of it. `older`: a browser whose windows can't send each other messages. `page.now` is
+// the time there
+function openPage(kept = {}, answers = {}, older = false) {
   const store = new Map(Object.entries(kept));
   const elements = new Map(IDS.map((id) => [id, new Element('div')]));
   const messages = elements.get('messages');
   messages.append(new Element('div'));
   messages.children[0].append(GREETING);
-  const page = { store, messages, heard: {}, asked: [], loads: 0, get: (id) => elements.get(id) };
+  const page = { store, messages, heard: {}, asked: [], loads: 0, told: [], now: 1000, get: (id) => elements.get(id) };
+  const window = { addEventListener: (name, f) => { page.heard[name] = f; } };
+  if (!older) {
+    window.BroadcastChannel = class {
+      constructor() { page.others = this; }
+      postMessage(what) { page.told.push(what); }
+    };
+  }
   page.run = vm.createContext({
-    URL, window: { addEventListener: (name, f) => { page.heard[name] = f; } }, setTimeout: (f) => f(),
+    URL, window, setTimeout: (f) => f(), Date: class extends Date { static now() { return page.now; } },
     navigator: { serviceWorker: { register: async (file) => { page.worker = file; } } },
     document: {
       createElement: (tag) => new Element(tag),
@@ -248,7 +257,7 @@ const CONVERSATION = {
 const LIST = { conversations: [{ id: 'c1', title: '[leasing:amy] Who is late?' }, { id: 'c2' }] };
 
 test('opening: the last conversation comes from the server', async () => {
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1', tc_conv_html: 'a copy of the older page' }, {
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1 amy', tc_conv_html: 'a copy of the older page' }, {
     'GET /conversations/c1': [200, CONVERSATION], 'GET /conversations': [200, LIST],
   });
   await settled();
@@ -262,11 +271,25 @@ test('opening: the last conversation comes from the server', async () => {
 });
 
 test('opening: a conversation that is gone leaves the greeting', async () => {
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c9' }, { 'GET /conversations': [200, LIST] });
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c9 amy' }, { 'GET /conversations': [200, LIST] });
   await settled();
   assert.deepEqual(inWindow(page), [GREETING]);
   assert.equal(page.get('conv-list').children.length, 2);
 });
+
+for (const [name, user, stored, comes] of [
+  ['of somebody whose name is two words', 'amy lee', 'c1 amy lee', true],
+  ['of somebody else', 'amy', 'c1 ben', false],
+  ['of somebody whose name ends alike', 'lee', 'c1 amy lee', false],
+  ['that an older page stored without a name', 'amy', 'c1', false],
+]) {
+  test(`opening: a conversation ${name} ${comes ? 'comes' : 'stays closed'}`, async () => {
+    const page = openPage({ ...SIGNED_IN, tc_user: user, tc_conv_id: stored }, { 'GET /conversations/c1': [200, CONVERSATION] });
+    await settled();
+    assert.equal(page.asked.some((request) => request.startsWith('GET /conversations/')), comes);
+    assert.deepEqual(inWindow(page), comes ? ['Who is (bold late)?', 'Nobody.'] : [GREETING]);
+  });
+}
 
 for (const [name, answer, line] of [
   ['answered', [200, { response: 'Yes.', conversation_id: 'c1' }], 'Yes.(time)'],
@@ -274,7 +297,7 @@ for (const [name, answer, line] of [
 ]) {
   test(`opening: a question ${name} meanwhile stays`, async () => {
     let give;
-    const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1' }, {
+    const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1 amy' }, {
       'GET /conversations/c1': new Promise((resolve) => { give = resolve; }), 'POST /query': answer,
     });
     await ask(page, 'Is it paid?');
@@ -286,7 +309,7 @@ for (const [name, answer, line] of [
 
 test('opening: a chat begun meanwhile stays', async () => {
   let give;
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1' }, {
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1 amy' }, {
     'GET /conversations/c1': new Promise((resolve) => { give = resolve; }),
   });
   page.run.newChat();
@@ -305,12 +328,123 @@ test('a conversation from the list opens and the list closes', async () => {
   page.get('conv-list').children[0].onclick();
   await settled();
   assert.deepEqual(inWindow(page), ['Who is (bold late)?', 'Nobody.']);
-  assert.equal(page.store.get('tc_conv_id'), 'c1');
+  assert.equal(page.store.get('tc_conv_id'), 'c1 amy');
   assert.equal(page.get('sidebar').classes.has('open'), false);
 });
 
+// ─── Signing in ───
+// Presses Sign In. What comes back gives the answer to this press: its status (0: no connection), then, once `between`
+// has happened, what it says
+function press(page, answers, name) {
+  page.get('login-user').value = name;
+  page.get('login-pin').value = '0000';
+  let give, fail;
+  answers['POST /auth/login'] = new Promise((resolve, reject) => { [give, fail] = [resolve, reject]; });
+  page.run.doLogin();
+  return async (status = 200, between = () => {}) => {
+    let say;
+    if (status) give([status, new Promise((resolve) => { say = resolve; })]);
+    else fail(new Error('offline'));
+    await settled();
+    between();
+    say?.(status === 200 ? { token: `key of ${name}`, username: name, display_name: name } : { detail: 'Wrong PIN' });
+    await settled();
+  };
+}
+const signIn = (page) => [page.store.get('tc_token'), page.get('chat-screen').style.display, page.get('login-error').textContent];
+
+test('Sign In: an answer opens the chat, a refusal says why', async () => {
+  for (const [status, seen] of [[200, ['key of amy', 'flex', '']], [401, [undefined, undefined, 'Wrong PIN']],
+    [0, [undefined, undefined, 'Connection error. Try again.']]]) {
+    const answers = {};
+    const page = openPage({}, answers);
+    await press(page, answers, 'amy')(status);
+    assert.deepEqual(signIn(page), seen);
+  }
+});
+
+test('Sign In pressed by two people: only the newest name counts, whichever is answered first', async () => {
+  for (const older of [200, 401, 0]) {
+    const answers = {};
+    let page = openPage({}, answers);
+    let presses = ['amy', 'ben'].map((name) => press(page, answers, name));
+    await presses[0](older);
+    assert.deepEqual(signIn(page), [undefined, undefined, ''], `${older}`);
+    await presses[1]();
+    assert.deepEqual(signIn(page), ['key of ben', 'flex', ''], `${older}`);
+    page = openPage({}, answers);
+    presses = ['amy', 'ben'].map((name) => press(page, answers, name));
+    await presses[1]();
+    await presses[0](older);
+    assert.deepEqual(signIn(page), ['key of ben', 'flex', ''], `${older}`);
+  }
+});
+
+// Two presses at one moment can get two different answers
+test('Sign In pressed twice by one person: the first answer that lets them in counts', async () => {
+  for (const order of [[[1, 401], [0, 200]], [[0, 200], [1, 401]], [[0, 401], [1, 200]], [[1, 0], [0, 200]], [[1, 200], [0, 200]]]) {
+    const answers = {};
+    const page = openPage({}, answers);
+    const presses = ['amy', 'amy'].map((name) => press(page, answers, name));
+    for (const [which, status] of order) await presses[which](status);
+    assert.deepEqual(signIn(page).slice(0, 2), ['key of amy', 'flex'], `${order}`);
+    assert.deepEqual(page.asked.filter((request) => request.startsWith('GET')), ['GET /conversations'], `${order}`);
+  }
+});
+
+test('Sign In: no press counts after a Logout, here or in another window', async () => {
+  const answers = {};
+  let page = openPage({}, answers);
+  const presses = ['amy', 'ben'].map((name) => press(page, answers, name));
+  await presses[1]();
+  await presses[0](200, page.run.doLogout);
+  assert.deepEqual([page.store.size, page.loads, ...signIn(page)], [0, 1, undefined, 'none', '']);
+  page = openPage({}, answers);
+  await press(page, answers, 'amy')(200, () => {
+    page.others.onmessage({ data: page.now });
+    assert.deepEqual(['login-user', 'login-pin'].map((id) => page.get(id).value), ['', '']);
+    page.get('login-user').value = 'amy';  // Somebody types the same name again
+  });
+  assert.deepEqual([page.store.size, page.loads, ...signIn(page)], [0, 0, undefined, undefined, '']);
+});
+
+// A window that was asleep takes an answer first and hears then of what happened before it
+test('Sign In: an answer that came in after a Logout counts no more once the window hears of that', async () => {
+  for (const [loggedOut, key, stays] of [[1500, 'key of amy', false], [500, 'key of amy', true], [2500, 'key of amy', true],
+    [1500, 'the next one', true]]) {
+    const answers = {};
+    const page = openPage({}, answers);
+    const answer = press(page, answers, 'amy');  // At 1000
+    page.now = 2000;
+    await answer();
+    page.store.set('tc_token', key);
+    page.others.onmessage({ data: loggedOut });
+    const seen = [page.store.size, page.loads, page.get('chat-screen').style.display, page.get('login-user').value, page.told];
+    assert.deepEqual(seen, stays ? [3, 0, 'flex', 'amy', []] : [0, 1, 'none', '', []], `${loggedOut}, ${key}`);
+  }
+});
+
+test('Sign In: the box for a question starts empty', async () => {
+  const answers = {};
+  const page = openPage({}, answers);
+  page.get('msg-input').value = 'made up';
+  await press(page, answers, 'ben')();
+  assert.equal(page.get('msg-input').value, '');
+});
+
+// The browser puts half-written words back only into a box with the same name. No test here can see it do so
+test('the box for a question has the name of whoever is signed in', async () => {
+  assert.doesNotMatch(PAGE, /<textarea[^>]* name=/);
+  assert.equal(openPage(SIGNED_IN).get('msg-input').name, 'amy');
+  const answers = {};
+  const page = openPage({}, answers);
+  assert.equal(page.get('msg-input').name, undefined);
+  await press(page, answers, 'ben')();
+  assert.equal(page.get('msg-input').name, 'ben');
+});
+
 // ─── Asking and leaving ───
-test('an answer: its file gets a line, and the device keeps the id alone', async () => {
+test('an answer: its file gets a line, and the device keeps the id and the name alone', async () => {
   const page = openPage(SIGNED_IN, {
     'POST /query': [200, {
       response: 'Here it is.', conversation_id: 'c3',
@@ -323,11 +457,24 @@ test('an answer: its file gets a line, and the device keeps the id alone', async
   await asking;
   assert.deepEqual(inWindow(page), [GREETING, 'The list, please(time)', 'Here it is.(time)',
     '\u{1F4CE} File: (link https://there.example/f.csv)(time)']);
-  assert.deepEqual(Object.fromEntries(page.store), { ...SIGNED_IN, tc_conv_id: 'c3' });
+  assert.deepEqual(Object.fromEntries(page.store), { ...SIGNED_IN, tc_conv_id: 'c3 amy' });
 });
 
-test('Logout empties the store and loads the page anew', async () => {
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1', tc_conv_html: 'x' }, {
+test('an answer that comes in after the next sign-in stays with whoever asked', async () => {
+  let give;
+  const page = openPage(SIGNED_IN, { 'POST /query': new Promise((resolve) => { give = resolve; }) });
+  const asking = ask(page, 'Is it paid?');
+  page.store.set('tc_token', 'the next one');  // Logout and a sign-in in another window. This one hasn't heard of them
+  page.store.set('tc_user', 'ben');
+  give([200, { response: 'Yes.', conversation_id: 'c1' }]);
+  await asking;
+  const next = openPage(Object.fromEntries(page.store), { 'GET /conversations/c1': [200, CONVERSATION] });
+  await settled();
+  assert.deepEqual([next.asked, inWindow(next)], [['GET /conversations'], [GREETING]]);
+});
+
+test('Logout empties the store, tells the other windows and loads the page anew', async () => {
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1 amy', tc_conv_html: 'x' }, {
     'GET /conversations': [200, LIST], 'POST /query': [200, { response: 'Yes.', conversation_id: 'c1' }],
   });
   await settled();
@@ -336,7 +483,7 @@ test('Logout empties the store and loads the page anew', async () => {
   const asking = page.run.sendMessage();
   boxes[2].value = 'made up';
   page.run.doLogout();
-  assert.deepEqual([page.store.size, page.loads], [0, 1]);
+  assert.deepEqual([page.store.size, page.told, page.loads], [0, [1000], 1]);
   assert.deepEqual(['login-screen', 'chat-screen'].map((id) => page.get(id).style.display), ['none', 'none']);
   assert.deepEqual(boxes.map((box) => box.value), ['', '', '']);
   assert.deepEqual(['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent), ['', '', '']);
@@ -344,12 +491,19 @@ test('Logout empties the store and loads the page anew', async () => {
   assert.equal(page.store.size, 0);
 });
 
+test('Logout in an older browser, whose windows send each other nothing', () => {
+  const page = openPage(SIGNED_IN, {}, true);
+  page.run.doLogout();
+  assert.deepEqual([page.store.size, page.loads], [0, 1]);
+});
+
 // `there`: what the other window does to the store that both share. This one hears of it at once (storage), or when the
 // browser, which had kept it, shows it again (pageshow)
 for (const [name, kept, there, empty] of [
   ['Logout', SIGNED_IN, (store) => store.clear(), true],
-  ['Logout, heard of after the next sign-in', SIGNED_IN, (store) => store.set('tc_token', 'the next one'), true],
-  ['another conversation', SIGNED_IN, (store) => store.set('tc_conv_id', 'c2'), false],
+  ['Logout, heard of after the next sign-in', SIGNED_IN,
+    (store) => store.set('tc_token', 'the next one').set('tc_conv_id', 'c7 ben'), true],
+  ['another conversation', SIGNED_IN, (store) => store.set('tc_conv_id', 'c2 amy'), false],
   ['a sign-in, with nobody signed in here', {}, (store) => store.set('tc_token', 'the next one'), false],
 ]) {
   test(`in another window: ${name}`, async () => {
@@ -371,7 +525,7 @@ for (const [name, kept, there, empty] of [
       assert.deepEqual([page.loads, page.get('chat-screen').style.display === 'none'], empty ? [1, true] : [0, false], event);
       const left = ['messages', 'conv-list', 'display-name'].map((id) => page.get(id).textContent);
       assert.equal(left.join('') + page.get('msg-input').value === '', empty, event);
-      assert.deepEqual([...page.store], stored, event);
+      assert.deepEqual([[...page.store], page.told], [stored, []], event);
       page.heard.pageshow();  // Somebody left the page before it had loaded anew, and comes back to it
       assert.equal(page.loads, empty ? 2 : 0, event);
     }
@@ -379,11 +533,11 @@ for (const [name, kept, there, empty] of [
 }
 
 test('an ended sign-in does the same once', async () => {
-  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1' }, {
+  const page = openPage({ ...SIGNED_IN, tc_conv_id: 'c1 amy' }, {
     'GET /conversations': [401, {}], 'GET /conversations/c1': [401, {}],
   });
   await settled();
-  assert.deepEqual([page.store.size, page.loads], [0, 1]);
+  assert.deepEqual([page.store.size, page.told, page.loads], [0, [1000], 1]);
   const anew = openPage({ tc_conv_id: 'c1', tc_conv_html: 'x' });
   await settled();
   assert.deepEqual([anew.asked, anew.loads, anew.store.size], [[], 0, 0]);
@@ -429,10 +583,19 @@ async function startWorker(stored) {
 }
 
 test('sw.js: an older store goes, and the open window loads once', { timeout: 5000 }, async () => {
-  const worker = await startWorker(['clemens-chat-v2']);
-  assert.deepEqual([...worker.stores], [['clemens-chat-v3', 'stored: /']]);
+  const worker = await startWorker(['clemens-chat-v3']);
+  assert.deepEqual([...worker.stores], [['clemens-chat-v4', 'stored: /']]);
   assert.deepEqual(worker.loaded, ['https://chat.example/']);
   assert.equal(worker.skipped, true);
+});
+
+// A device renews the page it has stored only when sw.js has a new version. So whoever changes the page gives sw.js a new
+// one, and writes both here: the version, and the page's sum as `git hash-object index.html` prints it
+test('sw.js: its version goes up with every change of the page', () => {
+  const page = PAGE.replaceAll('\r\n', '\n');
+  const sum = createHash('sha1').update(`blob ${Buffer.byteLength(page)}\0${page}`).digest('hex');
+  assert.deepEqual([read('sw.js').match(/CACHE = '([^']+)'/)[1], sum],
+    ['clemens-chat-v4', '2e694c88a961c02b112d817c9c8564180ba497d3']);
 });
 
 test('sw.js: a first visit loads nothing again', async () => {

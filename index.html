@@ -142,6 +142,8 @@ let username = localStorage.getItem('tc_user');
 let displayName = localStorage.getItem('tc_display');
 let conversationId = null;
 let isProcessing = false;
+let logouts = 0;  // Goes up with every Logout in another window
+let signedIn = {};  // When Sign In was pressed for this window's chat, and when its answer came
 
 // ─── Auth ───
 async function doLogin() {
@@ -149,23 +151,34 @@ async function doLogin() {
   const pin = document.getElementById('login-pin').value.trim();
   const errEl = document.getElementById('login-error');
   if (!user || !pin) { errEl.textContent = 'Enter username and PIN'; return; }
+  const [pressed, heard] = [Date.now(), logouts];
+  // No answer counts any more once somebody is in, after a Logout, or when another name stands in the form
+  const late = () => token || logouts !== heard || document.getElementById('login-user').value.trim() !== user;
   try {
     const res = await fetch(`${API}/auth/login`, {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({username: user, pin: pin}),
     });
-    if (!res.ok) { const e = await res.json(); errEl.textContent = e.detail || 'Login failed'; return; }
     const data = await res.json();
+    if (late()) return;
+    if (!res.ok) { errEl.textContent = data.detail || 'Login failed'; return; }
     token = data.token; username = data.username; displayName = data.display_name;
+    signedIn = { pressed, answered: Date.now() };
     localStorage.setItem('tc_token', token);
     localStorage.setItem('tc_user', username);
     localStorage.setItem('tc_display', displayName);
+    document.getElementById('msg-input').value = '';  // Whoever comes in at the form has no words of their own there
     showChat();
-  } catch (e) { errEl.textContent = 'Connection error. Try again.'; }
+  } catch (e) { if (!late()) errEl.textContent = 'Connection error. Try again.'; }
 }
 
 function doLogout() {
   if (!token) return;  // An answer can still come in after Logout, and by then the next one may have signed in
+  others?.postMessage(Date.now());
+  leave();
+}
+
+function leave() {
   localStorage.removeItem('tc_token'); localStorage.removeItem('tc_user'); localStorage.removeItem('tc_display');
   localStorage.removeItem('tc_conv_id'); localStorage.removeItem('tc_conv_html');
   startAnew();
@@ -190,21 +203,40 @@ for (const event of ['storage', 'pageshow']) {
   });
 }
 
+// Every window hears of a Logout by a message too. A sign-in that it still waits for doesn't count then. And Edge and
+// Chrome give up a page that they keep for Back when a message comes in for it, so a click on Back loads it anew
+const others = window.BroadcastChannel && new window.BroadcastChannel('tc_logout');  // An older browser has none
+if (others) others.onmessage = ({ data: loggedOut }) => {
+  logouts += 1;
+  if (!token) for (const id of ['login-user', 'login-pin']) document.getElementById(id).value = '';
+  // A window that was asleep can take the answer to its sign-in first, and hear only then of a Logout from before it
+  else if (signedIn.pressed <= loggedOut && loggedOut <= signedIn.answered && localStorage.getItem('tc_token') === token) leave();
+};
+
 function showChat() {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('chat-screen').style.display = 'flex';
   document.getElementById('display-name').textContent = displayName;
+  // On the way back to a page the browser puts half-written words only into a box with the same name
+  document.getElementById('msg-input').name = username;
   // Only the id of the last conversation is kept here; its messages come from the server
-  const savedConvId = localStorage.getItem('tc_conv_id');
+  const savedConvId = savedConversation();
   if (savedConvId) loadConversation(savedConvId, true);
   loadConversations();
 }
 
 // ─── Persistence ───
+// All windows of a browser share what is kept here, so the conversation is kept with the name of whoever has it
 function saveConversationState() {
   if (conversationId && token) {  // An answer can still come in after Logout
-    localStorage.setItem('tc_conv_id', conversationId);
+    localStorage.setItem('tc_conv_id', `${conversationId} ${username}`);
   }
+}
+
+// The last conversation of whoever is signed in, or null. One without a name is nobody's: an older page wrote it
+function savedConversation() {
+  const [id, ...name] = (localStorage.getItem('tc_conv_id') ?? '').split(' ');
+  return name.join(' ') === username ? id : null;
 }
 
 function clearConversationState() {
@@ -376,7 +408,7 @@ async function loadConversation(id, opening = false) {
     const conv = await res.json();
     const msgs = document.getElementById('messages');
     // What somebody did meanwhile goes first: more than the greeting is there, or another chat
-    if (opening && (msgs.children.length > 1 || localStorage.getItem('tc_conv_id') !== id)) return;
+    if (opening && (msgs.children.length > 1 || savedConversation() !== id)) return;
     conversationId = id;
     msgs.textContent = '';
     for (const m of conv.messages || []) {
