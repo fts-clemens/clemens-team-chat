@@ -46,11 +46,13 @@ for (const way of ['innerHTML', 'outerHTML', 'insertAdjacentHTML']) {
 }
 
 // Opens the page. `kept`: what the device has stored. `answers`: what the server says to a request,
-// as [status, body] or a promise of it. `older`: a browser whose windows can't send each other messages. `page.now` is
-// the time there
-function openPage(kept = {}, answers = {}, older = false) {
+// as [status, body] or a promise of it. Then what is special about the browser. `older`: its windows can't send each other
+// messages. `words`: it puts them into the box for a question while it reads the page. `styles`: it knows these.
+// `page.now` is the time there
+function openPage(kept = {}, answers = {}, { older = false, words = '', styles = [] } = {}) {
   const store = new Map(Object.entries(kept));
   const elements = new Map(IDS.map((id) => [id, new Element('div')]));
+  elements.get('msg-input').value = words;
   const messages = elements.get('messages');
   messages.append(new Element('div'));
   messages.children[0].append(GREETING);
@@ -64,6 +66,7 @@ function openPage(kept = {}, answers = {}, older = false) {
   }
   page.run = vm.createContext({
     URL, window, setTimeout: (f) => f(), Date: class extends Date { static now() { return page.now; } },
+    CSS: { supports: (name) => styles.includes(name) },
     navigator: { serviceWorker: { register: async (file) => { page.worker = file; } } },
     document: {
       createElement: (tag) => new Element(tag),
@@ -363,6 +366,42 @@ test('Sign In: an answer opens the chat, a refusal says why', async () => {
   }
 });
 
+test('Sign In: capitals and blanks make no other name', async () => {
+  for (const [name, then] of [['amy', 'Amy'], ['Amy', 'amy'], ['amy', ' amy ']]) {
+    const answers = {};
+    const page = openPage({}, answers);
+    await press(page, answers, name)(200, () => { page.get('login-user').value = then; });
+    assert.deepEqual(signIn(page), [`key of ${name}`, 'flex', ''], `${name}, then "${then}"`);
+  }
+});
+
+test('Sign In: when the browser refuses to keep something nobody is in, nor after the next load, and the next press counts', async () => {
+  for (const [refused, older] of ['tc_user', 'tc_display', 'tc_token'].flatMap((name) => [[name, {}], [name, SIGNED_IN]])) {
+    const answers = {};
+    const page = openPage({}, answers);
+    for (const [name, value] of Object.entries(older)) page.store.set(name, value);  // Another window did, meanwhile
+    const keep = page.store.set;
+    page.store.set = (name, value) => {
+      if (name === refused) throw new Error('no room');
+      return keep.call(page.store, name, value);
+    };
+    await press(page, answers, 'amy')();
+    assert.deepEqual(signIn(page), [undefined, undefined, 'Connection error. Try again.'], refused);
+    assert.equal(openPage(Object.fromEntries(page.store)).get('chat-screen').style.display, undefined, refused);
+    page.store.set = keep;
+    await press(page, answers, 'amy')();
+    assert.deepEqual(signIn(page).slice(0, 2), ['key of amy', 'flex'], refused);
+  }
+});
+
+test('Sign In: a key that was kept without a name lets nobody in, and the next press counts', async () => {
+  const answers = {};
+  const page = openPage({ tc_token: 'made-up' }, answers);
+  assert.deepEqual(signIn(page), ['made-up', undefined, '']);
+  await press(page, answers, 'amy')();
+  assert.deepEqual(signIn(page), ['key of amy', 'flex', '']);
+});
+
 test('Sign In pressed by two people: only the newest name counts, whichever is answered first', async () => {
   for (const older of [200, 401, 0]) {
     const answers = {};
@@ -432,7 +471,14 @@ test('Sign In: the box for a question starts empty', async () => {
   assert.equal(page.get('msg-input').value, '');
 });
 
-// The browser puts half-written words back only into a box with the same name. No test here can see it do so
+// On the way back to a page some browsers fill the box while they still read the page
+test('opening: the box for a question starts empty too, with somebody signed in or nobody', () => {
+  for (const kept of [{ tc_token: 'made-up', tc_user: 'ben', tc_display: 'Ben' }, {}]) {
+    assert.equal(openPage(kept, {}, { words: 'made up' }).get('msg-input').value, '', kept.tc_user);
+  }
+});
+
+// The others put half-written words back only into a box with the same name. No test here can see them do so
 test('the box for a question has the name of whoever is signed in', async () => {
   assert.doesNotMatch(PAGE, /<textarea[^>]* name=/);
   assert.equal(openPage(SIGNED_IN).get('msg-input').name, 'amy');
@@ -441,6 +487,14 @@ test('the box for a question has the name of whoever is signed in', async () => 
   assert.equal(page.get('msg-input').name, undefined);
   await press(page, answers, 'ben')();
   assert.equal(page.get('msg-input').name, 'ben');
+});
+
+// Firefox keeps nothing of a box with "off", also not for a closed tab. No test here can see that either
+test('the box for a question has "off" in Firefox alone', () => {
+  assert.doesNotMatch(PAGE, /<textarea[^>]* autocomplete=/);
+  for (const [style, expected] of [['-moz-appearance', 'off'], ['-webkit-appearance', undefined]]) {
+    assert.equal(openPage(SIGNED_IN, {}, { styles: [style] }).get('msg-input').autocomplete, expected, style);
+  }
 });
 
 // ─── Asking and leaving ───
@@ -492,7 +546,7 @@ test('Logout empties the store, tells the other windows and loads the page anew'
 });
 
 test('Logout in an older browser, whose windows send each other nothing', () => {
-  const page = openPage(SIGNED_IN, {}, true);
+  const page = openPage(SIGNED_IN, {}, { older: true });
   page.run.doLogout();
   assert.deepEqual([page.store.size, page.loads], [0, 1]);
 });
@@ -583,8 +637,8 @@ async function startWorker(stored) {
 }
 
 test('sw.js: an older store goes, and the open window loads once', { timeout: 5000 }, async () => {
-  const worker = await startWorker(['clemens-chat-v3']);
-  assert.deepEqual([...worker.stores], [['clemens-chat-v4', 'stored: /']]);
+  const worker = await startWorker(['clemens-chat-v4']);
+  assert.deepEqual([...worker.stores], [['clemens-chat-v5', 'stored: /']]);
   assert.deepEqual(worker.loaded, ['https://chat.example/']);
   assert.equal(worker.skipped, true);
 });
@@ -595,7 +649,7 @@ test('sw.js: its version goes up with every change of the page', () => {
   const page = PAGE.replaceAll('\r\n', '\n');
   const sum = createHash('sha1').update(`blob ${Buffer.byteLength(page)}\0${page}`).digest('hex');
   assert.deepEqual([read('sw.js').match(/CACHE = '([^']+)'/)[1], sum],
-    ['clemens-chat-v4', '2e694c88a961c02b112d817c9c8564180ba497d3']);
+    ['clemens-chat-v5', '4cf20cfb3f219c9f22acad695f9082759bd8a12f']);
 });
 
 test('sw.js: a first visit loads nothing again', async () => {
