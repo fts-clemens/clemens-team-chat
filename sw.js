@@ -1,6 +1,6 @@
 // Service worker for PWA — enables "Add to Home Screen" on mobile
 // Goes up by one with every change of index.html: only then does a device renew the page it has stored
-const CACHE = 'clemens-chat-v6';
+const CACHE = 'clemens-chat-v7';
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(['/'])));
@@ -24,8 +24,9 @@ async function replaceOlderPages() {
 }
 
 self.addEventListener('fetch', (e) => {
-  // The page comes from the network; the stored one only stands in without a connection
+  // The page comes from the network; the stored one only stands in without a connection.
+  // 'no-cache': the server is asked each time, so it is always the newest one
   if (e.request.mode === 'navigate') {
-    e.respondWith(fetch(e.request).catch(() => caches.match('/')));
+    e.respondWith(fetch(new Request(e.request, {cache: 'no-cache'})).catch(() => caches.match('/')));
   }
 });
