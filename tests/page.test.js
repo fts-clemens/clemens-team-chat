@@ -258,8 +258,8 @@ test('the page starts with one message, the greeting', () => {
   assert.equal(PAGE.match(/class="msg /g).length, 1);
 });
 
-test('the page starts its worker', () => {
-  assert.equal(openPage().worker, 'sw.js');
+test('the page starts its worker, at every address of it', () => {
+  assert.equal(openPage().worker, '/sw.js');
 });
 
 const CONVERSATION = {
@@ -644,11 +644,9 @@ async function startWorker(stored) {
       delete: async (name) => worker.stores.delete(name),
       match: async () => worker.stores.values().next().value,
     },
-    // As in a browser: like the request that is given, with what is asked for beside it
-    Request: class { constructor(request, how) { Object.assign(this, request, how); } },
-    fetch: async (request) => {
+    fetch: async (address, how) => {
       if (!worker.online) throw new Error('offline');
-      worker.asked.push([request.url, request.cache]);
+      worker.asked.push([address, { ...how }]);
       return 'from the network';
     },
   });
@@ -658,15 +656,15 @@ async function startWorker(stored) {
     heard[name]?.({ ...event, [name === 'fetch' ? 'respondWith' : 'waitUntil']: take });
     return answer;
   };
-  worker.get = (mode) => worker.fire('fetch', { request: { mode, url } });
+  worker.get = (mode) => worker.fire('fetch', { request: { mode, url, headers: 'as the browser sends them' } });
   for (const event of ['install', 'activate']) assert.equal(await worker.fire(event), undefined);  // The browser waits for it
   await settled();
   return worker;
 }
 
 test('sw.js: an older store goes, and the open window loads once', { timeout: 5000 }, async () => {
-  const worker = await startWorker(['clemens-chat-v6']);
-  assert.deepEqual([...worker.stores], [['clemens-chat-v7', 'stored: /']]);
+  const worker = await startWorker(['clemens-chat-v7']);
+  assert.deepEqual([...worker.stores], [['clemens-chat-v8', 'stored: /']]);
   assert.deepEqual(worker.loaded, ['https://chat.example/']);
   assert.equal(worker.skipped, true);
 });
@@ -677,7 +675,7 @@ test('sw.js: its version goes up with every change of the page', () => {
   const page = PAGE.replaceAll('\r\n', '\n');
   const sum = createHash('sha1').update(`blob ${Buffer.byteLength(page)}\0${page}`).digest('hex');
   assert.deepEqual([read('sw.js').match(/CACHE = '([^']+)'/)[1], sum],
-    ['clemens-chat-v7', '3a883f93283c63497bbfe27191a1d9170edf0f98']);
+    ['clemens-chat-v8', '4d710d266fff03eb400e0f11955ca93cc072701d']);
 });
 
 test('sw.js: a first visit loads nothing again', async () => {
@@ -687,7 +685,10 @@ test('sw.js: a first visit loads nothing again', async () => {
 test('sw.js: the page comes from the network, without one the stored page', async () => {
   const worker = await startWorker([]);
   assert.equal(await worker.get('navigate'), 'from the network');
-  assert.deepEqual(worker.asked, [['https://chat.example/', 'no-cache']]);  // The newest page, whatever the browser has stored
+  // By its address, and never out of what the browser has stored: so it is the newest page
+  assert.deepEqual(worker.asked, [
+    ['https://chat.example/', { headers: 'as the browser sends them', cache: 'no-cache', redirect: 'manual' }],
+  ]);
   worker.online = false;
   assert.equal(await worker.get('navigate'), 'stored: /');
 });
